@@ -1,0 +1,9 @@
+node_modules/
+dist/
+backup-*/
+argus-desktop/
+argus-tryfree-worker/
+fix-*.ps1
+*.log
+argus-data.json
+.env
