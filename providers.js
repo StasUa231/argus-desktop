@@ -192,7 +192,12 @@ function buildRequest(config, messages){
       url: `${(config.base_url || '').replace(/\/$/, '')}/chat`,
       options: {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // Owner admin key, only when activated in Settings. The worker
+          // hashes it and compares to its stored hash, then skips the cap.
+          ...(config.admin_key ? { 'X-Argus-Admin-Key': config.admin_key } : {}),
+        },
         body: JSON.stringify({
           deviceId: config.device_id || 'unknown',
           model: config.model,

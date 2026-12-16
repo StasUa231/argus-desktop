@@ -404,8 +404,9 @@
         </div>
         <label class="argus-label">Pro license key</label>
         <div style="display:flex;gap:8px;">
-          <input class="argus-input" id="argus-license-key" placeholder="Paste license key after purchase" style="flex:1;" />
+          <input class="argus-input" id="argus-license-key" placeholder="Paste license key after purchase" autocomplete="off" spellcheck="false" style="flex:1;" />
           <button class="argus-btn-ghost" id="argus-license-activate">Activate</button>
+          <button class="argus-btn-ghost" id="argus-license-deactivate">Deactivate</button>
         </div>
         <div id="argus-license-result" style="margin-top:8px;"></div>
       </div>
@@ -498,6 +499,10 @@
     proPriceLabel: '$79/year or $129 lifetime',
     checkoutUrl: '',            // TODO: paste Polar/Paddle/Gumroad checkout URL
     licenseValidationUrl: '',   // TODO: paste license validation endpoint URL
+    // Owner admin key, SHA-256 only. Plaintext is never in the repo.
+    // Anyone who learns the key gets Pro, so keep it private and rotate
+    // it before paid launch. Server validation (Polar) replaces this.
+    adminKeySha256: '3eb0516840672b851725dcf8896598d0d7e25deaed6898341ae3ee539c090609',
   };
 
   // === ARGUS PURE HELPERS START (no DOM — unit-tested by extraction) ===
@@ -595,6 +600,15 @@
   function tryFreeUsedToday(usage, dateKey){
     if (!usage || usage.date !== dateKey) return 0;
     return Math.max(0, Number(usage.count) || 0);
+  }
+  function normalizeLicenseKey(raw){
+    return String(raw == null ? '' : raw).trim().toUpperCase().replace(/\s+/g, '');
+  }
+  function isAdminKeyFormat(key){
+    return /^ARGUS-ADMIN-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(normalizeLicenseKey(key));
+  }
+  function isAdminPlan(plan){
+    return !!(plan && plan.plan === 'pro' && plan.source === 'admin' && isAdminKeyFormat(plan.licenseKey));
   }
   // CSV holdings import. Columns are mapped by header name with aliases
   // (Wealthsimple and other brokers put Name, Currency, Account type etc.
@@ -742,6 +756,24 @@
   async function isPro(){
     return (await getPlan()).plan === 'pro';
   }
+  async function sha256Hex(text){
+    const bytes = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function isValidAdminKey(rawKey){
+    const key = normalizeLicenseKey(rawKey);
+    if (!isAdminKeyFormat(key)) return false;
+    return (await sha256Hex(key)) === ARGUS_PLAN.adminKeySha256;
+  }
+  async function activateAdminKey(rawKey){
+    const key = normalizeLicenseKey(rawKey);
+    if (!(await isValidAdminKey(key))) return false;
+    await window.storage.set('argus-plan', JSON.stringify({
+      plan: 'pro', source: 'admin', licenseKey: key, validatedAt: new Date().toISOString()
+    }));
+    return true;
+  }
 
   function showUpgradePrompt(reason){
     return new Promise((resolve) => {
@@ -805,6 +837,19 @@
   async function aiChatCompletionGuarded(cfg, messages){
     if (!cfg || cfg.provider !== 'TryFree'){
       return window.electronAPI.aiChatCompletion(cfg, messages);
+    }
+    const plan = await getPlan();
+    if (isAdminPlan(plan)){
+      // Owner admin: no local cap, no usage counting. The key rides to
+      // the Try Free worker, which checks the same hash server-side and
+      // skips its daily limit. Until that worker build is deployed the
+      // server cap still applies, so surface that honestly.
+      const result = await window.electronAPI.aiChatCompletion(
+        { ...cfg, admin_key: normalizeLicenseKey(plan.licenseKey) }, messages);
+      if (!result.ok && result.limitReached){
+        return { ...result, error: 'Admin key is active in the app, but the Try Free worker has not been deployed with admin support yet, so the server daily cap still applies.' };
+      }
+      return result;
     }
     const used = tryFreeUsedToday(await getTryFreeUsage(), todayKey());
     if (used >= ARGUS_PLAN.freeDailyAiMessages){
@@ -2536,6 +2581,10 @@ Keep it concise given limited output length.`;
     const el = document.getElementById('argus-plan-status');
     if (!el) return;
     const plan = await getPlan();
+    if (isAdminPlan(plan)){
+      el.textContent = 'Argus Admin — Pro unlocked, unlimited portfolios and holdings, unlimited hosted AI. Keep your admin key private.';
+      return;
+    }
     if (plan.plan === 'pro'){
       el.textContent = 'Argus Pro — unlimited portfolios and holdings. Thank you for supporting Argus.';
       return;
@@ -2565,6 +2614,16 @@ Keep it concise given limited output length.`;
       out.innerHTML = `<div class="argus-provider-note">Paste the license key from your purchase email first.</div>`;
       return;
     }
+    if (isAdminKeyFormat(key)){
+      if (await activateAdminKey(key)){
+        document.getElementById('argus-license-key').value = '';
+        out.innerHTML = `<div class="argus-provider-note" style="border-color:var(--green);color:var(--green);">Admin activated. Pro, unlimited portfolios and holdings, and unlimited hosted AI unlocked.</div>`;
+        refreshPlanStatus();
+      } else {
+        out.innerHTML = `<div class="argus-provider-note" style="border-color:var(--red);color:var(--red);">That admin key is not valid. Check it and try again. Nothing was changed.</div>`;
+      }
+      return;
+    }
     if (!ARGUS_PLAN.licenseValidationUrl){
       // Honest plumbing: no fake unlock. Once the payment account exists,
       // set ARGUS_PLAN.licenseValidationUrl and this activates for real.
@@ -2591,6 +2650,13 @@ Keep it concise given limited output length.`;
     } catch (e) {
       out.innerHTML = `<div class="argus-provider-note" style="border-color:var(--red);color:var(--red);">Couldn't reach the license server — check your connection and try again.</div>`;
     }
+  });
+  document.getElementById('argus-license-deactivate').addEventListener('click', async () => {
+    const out = document.getElementById('argus-license-result');
+    await window.storage.set('argus-plan', JSON.stringify({ plan: 'free' }));
+    document.getElementById('argus-license-key').value = '';
+    out.innerHTML = `<div class="argus-provider-note">Deactivated. Back on the Free plan. Enter a key any time to unlock Pro again.</div>`;
+    refreshPlanStatus();
   });
   document.getElementById('argus-settings-close').addEventListener('click', closeSettings);
   settingsOverlay.addEventListener('click', (e) => { if (e.target === settingsOverlay) closeSettings(); });

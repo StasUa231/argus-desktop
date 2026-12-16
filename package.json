@@ -1,6 +1,6 @@
 {
   "name": "argus-desktop",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Argus — AI-assisted investing research, running locally with your own API key.",
   "main": "main.js",
   "scripts": {
