@@ -58,6 +58,12 @@ const MODEL_CATALOG = {
   },
 };
 
+// AI calls can legitimately take a while, but never forever.
+const FETCH_TIMEOUT_MS = 90000;
+function fetchWithTimeout(url, options){
+  return fetch(url, { ...(options || {}), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+}
+
 function listStaticModels(provider){
   return (MODEL_CATALOG[provider] && MODEL_CATALOG[provider].models) || [];
 }
@@ -72,7 +78,7 @@ async function listModels(config){
 
   if (provider === 'TryFree'){
     try {
-      const r = await fetch(`${(config.base_url || '').replace(/\/$/, '')}/models`);
+      const r = await fetchWithTimeout(`${(config.base_url || '').replace(/\/$/, '')}/models`);
       const data = await r.json();
       if (data.models && data.models.length) return data.models;
     } catch (e) { /* fall through to a safe default */ }
@@ -81,7 +87,7 @@ async function listModels(config){
 
   if (provider === 'OpenRouter'){
     try {
-      const r = await fetch('https://openrouter.ai/api/v1/models');
+      const r = await fetchWithTimeout('https://openrouter.ai/api/v1/models');
       const data = await r.json();
       const models = (data.data || []).map(m => ({ id: m.id, label: m.name || m.id, context: m.context_length }));
       if (models.length) return models;
@@ -92,7 +98,7 @@ async function listModels(config){
   if (provider === 'Ollama'){
     try {
       const base = (config.base_url || 'http://localhost:11434').replace(/\/$/, '');
-      const r = await fetch(`${base}/api/tags`);
+      const r = await fetchWithTimeout(`${base}/api/tags`);
       const data = await r.json();
       const models = (data.models || []).map(m => ({ id: m.name, label: m.name, context: null }));
       if (models.length) return models;
@@ -162,19 +168,19 @@ async function chatWithTools(config, messages, tools){
   }
   try {
     const { url, options } = openAiCompatibleRequest(baseUrl, config, messages, tools);
-    const r = await fetch(url, options);
+    const r = await fetchWithTimeout(url, options);
     const text = await r.text();
     let data;
     try { data = JSON.parse(text); } catch (e) { data = null; }
     if (!r.ok){
       const msg = (data && ((typeof data.error === 'string' ? data.error : data.error?.message) || data.message)) || `HTTP ${r.status}`;
-      return { ok: false, message: null, error: msg };
+      return { ok: false, message: null, error: msg, status: r.status };
     }
     const message = data && data.choices && data.choices[0] && data.choices[0].message;
-    if (!message) return { ok: false, message: null, error: 'Empty response from provider.' };
-    return { ok: true, message, error: null };
+    if (!message) return { ok: false, message: null, error: 'Empty response from provider.', status: r.status };
+    return { ok: true, message, error: null, status: r.status };
   } catch (err) {
-    return { ok: false, message: null, error: String(err && err.message ? err.message : err) };
+    return { ok: false, message: null, error: String(err && err.message ? err.message : err), status: 0 };
   }
 }
 
@@ -295,22 +301,27 @@ function extractText(provider, data){
 async function chatCompletion(config, messages){
   try {
     const { url, options } = buildRequest(config, messages);
-    const r = await fetch(url, options);
+    const r = await fetchWithTimeout(url, options);
     const text = await r.text();
     let data;
     try { data = JSON.parse(text); } catch (e) { data = null; }
 
     if (!r.ok){
       const msg = (data && ((typeof data.error === 'string' ? data.error : data.error?.message) || data.message)) || `HTTP ${r.status}`;
-      return { ok: false, text: '', error: msg, raw: data };
+      // Surface the Try Free daily cap as a first-class result so the UI can
+      // show the upgrade prompt instead of a raw provider error. The worker
+      // is the real enforcer; this just translates its answer.
+      const limitReached = config.provider === 'TryFree' &&
+        (r.status === 429 || /limit|quota|free messages/i.test(msg));
+      return { ok: false, text: '', error: msg, raw: data, status: r.status, limitReached };
     }
     const replyText = extractText(config.provider, data || {});
-    if (!replyText) return { ok: false, text: '', error: 'Empty response from provider.', raw: data };
-    return { ok: true, text: replyText, error: null, raw: data };
+    if (!replyText) return { ok: false, text: '', error: 'Empty response from provider.', raw: data, status: r.status };
+    return { ok: true, text: replyText, error: null, raw: data, status: r.status };
   } catch (err) {
     console.error('[Argus] fetch error in chatCompletion:', err);
     const causeText = err && err.cause ? ` (${String(err.cause.code || err.cause.message || err.cause)})` : '';
-    return { ok: false, text: '', error: `${String(err && err.message ? err.message : err)}${causeText}`, raw: null };
+    return { ok: false, text: '', error: `${String(err && err.message ? err.message : err)}${causeText}`, raw: null, status: 0 };
   }
 }
 
@@ -320,6 +331,19 @@ async function chatCompletion(config, messages){
  */
 async function testConnection(config){
   const start = Date.now();
+  // Try Free: ping the worker's model list instead of sending a chat
+  // message, so testing the connection doesn't burn one of the 5 free
+  // daily messages.
+  if (config.provider === 'TryFree'){
+    try {
+      const r = await fetchWithTimeout(`${(config.base_url || '').replace(/\/$/, '')}/models`);
+      const latencyMs = Date.now() - start;
+      if (!r.ok) return { ok: false, latencyMs, provider: config.provider, model: config.model, message: `Free service unreachable (HTTP ${r.status}).` };
+      return { ok: true, latencyMs, provider: config.provider, model: config.model, message: 'Connected successfully.' };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - start, provider: config.provider, model: config.model, message: String(err && err.message ? err.message : err) };
+    }
+  }
   const result = await chatCompletion(config, [{ role: 'user', content: 'Reply with just: OK' }]);
   const latencyMs = Date.now() - start;
   if (!result.ok){

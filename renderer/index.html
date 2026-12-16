@@ -396,6 +396,20 @@
       </div>
       <div id="argus-test-result" style="margin-top:10px;"></div>
 
+      <div style="border-top:1px solid var(--line);margin-top:22px;padding-top:16px;">
+        <label class="argus-label" style="margin-top:0;">Argus Plan</label>
+        <div class="argus-provider-note" id="argus-plan-status">Free plan</div>
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <button class="argus-btn-ghost" id="argus-upgrade-btn" style="flex:1;">Upgrade to Pro</button>
+        </div>
+        <label class="argus-label">Pro license key</label>
+        <div style="display:flex;gap:8px;">
+          <input class="argus-input" id="argus-license-key" placeholder="Paste license key after purchase" style="flex:1;" />
+          <button class="argus-btn-ghost" id="argus-license-activate">Activate</button>
+        </div>
+        <div id="argus-license-result" style="margin-top:8px;"></div>
+      </div>
+
       <div style="display:flex;gap:8px;margin-top:18px;">
         <button class="argus-btn" id="argus-settings-save" style="flex:1;">Save</button>
         <button class="argus-btn-ghost" id="argus-settings-reset" style="flex:1;">Reset</button>
@@ -469,6 +483,346 @@
     autoRunExplore: false,
   };
 
+  // ==========================================================================
+  // PLAN / MONETIZATION CONFIG
+  // Drop the real checkout + license-validation URLs in here when the
+  // parent-owned payment account exists (Polar/Paddle/Gumroad — see
+  // PLAN.md). Until then the upgrade prompt explains Pro is coming and
+  // points people at bring-your-own-key, which is free and unlimited.
+  // No payment is faked anywhere in this file.
+  // ==========================================================================
+  const ARGUS_PLAN = {
+    freeDailyAiMessages: 5,     // Try Free cap (also enforced by the worker)
+    freePortfolios: 1,          // Free plan portfolio limit
+    freeHoldingsPerPortfolio: 15,
+    proPriceLabel: '$79/year or $129 lifetime',
+    checkoutUrl: '',            // TODO: paste Polar/Paddle/Gumroad checkout URL
+    licenseValidationUrl: '',   // TODO: paste license validation endpoint URL
+  };
+
+  // === ARGUS PURE HELPERS START (no DOM — unit-tested by extraction) ===
+  function normalizeTicker(raw){
+    return String(raw == null ? '' : raw).trim().toUpperCase();
+  }
+  function isValidTicker(ticker){
+    // AAPL, BRK.B, SHOP.TO, BTC-USD, ^GSPC, ES=F
+    return /^[A-Z0-9][A-Z0-9.\-^=]{0,14}$/.test(ticker);
+  }
+  // Clean a numeric cell from a broker CSV or manual entry: strips
+  // thousands separators, $ signs, percent signs and spaces, and treats
+  // (123) as -123. Returns NaN for anything that is not a plain number,
+  // so "1,000" is 1000 and "abc" is an error, never a silent 0 or 1.
+  function cleanNumber(raw){
+    if (typeof raw === 'number') return raw;
+    if (raw == null) return NaN;
+    let t = String(raw).trim();
+    if (!t) return NaN;
+    let sign = 1;
+    if (/^\(.*\)$/.test(t)){ sign = -1; t = t.slice(1, -1); }
+    t = t.replace(/[$,%\s]/g, '').replace(/^(CAD|USD)/i, '').replace(/(CAD|USD)$/i, '');
+    if (!/^[+-]?(\d+\.?\d*|\.\d+)$/.test(t)) return NaN;
+    return sign * Number(t);
+  }
+  function validateHoldingInput(rawTicker, rawShares, rawCost){
+    const ticker = normalizeTicker(rawTicker);
+    const shares = cleanNumber(rawShares);
+    const costBlank = (rawCost === '' || rawCost == null || String(rawCost).trim() === '');
+    const costBasis = costBlank ? 0 : cleanNumber(rawCost);
+    if (!ticker) return { ok:false, error:'Enter a ticker symbol.' };
+    if (!isValidTicker(ticker)) return { ok:false, error:`"${ticker}" doesn't look like a ticker. Use symbols like AAPL, SHOP.TO or BRK.B.` };
+    if (!isFinite(shares) || shares <= 0) return { ok:false, error:'Shares must be a number greater than 0 (fractions are OK).' };
+    if (!isFinite(costBasis) || costBasis < 0) return { ok:false, error:'Average cost must be 0 or more. Leave it blank if you don\'t know it.' };
+    return { ok:true, ticker, shares, costBasis };
+  }
+  // Adding a ticker you already own merges into one position with a
+  // share-weighted average cost, instead of creating duplicate rows.
+  function mergeHolding(holdings, incoming){
+    const list = (holdings || []).map(h => ({ ...h }));
+    const acct = h => String((h && h.account) || '').trim().toLowerCase();
+    const existing = list.find(h => normalizeTicker(h.ticker) === incoming.ticker
+      && (!acct(h) || !acct(incoming) || acct(h) === acct(incoming)));
+    if (!existing){
+      const row = { ticker: incoming.ticker, shares: incoming.shares, costBasis: incoming.costBasis || 0 };
+      if (incoming.account) row.account = incoming.account;
+      if (incoming.currency) row.currency = incoming.currency;
+      list.push(row);
+      return { holdings: list, merged: false };
+    }
+    if (!existing.account && incoming.account) existing.account = incoming.account;
+    if (!existing.currency && incoming.currency) existing.currency = incoming.currency;
+    const oldShares = Number(existing.shares) || 0;
+    const oldCost = Number(existing.costBasis) || 0;
+    const newShares = oldShares + incoming.shares;
+    if (oldCost > 0 && incoming.costBasis > 0 && newShares > 0){
+      existing.costBasis = (oldShares * oldCost + incoming.shares * incoming.costBasis) / newShares;
+    } else if (incoming.costBasis > 0){
+      existing.costBasis = incoming.costBasis;
+    }
+    existing.shares = newShares;
+    return { holdings: list, merged: true };
+  }
+  // Portfolio totals. Gain/loss is computed ONLY over holdings that have
+  // both a price and a cost basis — mixing priced-but-uncosted holdings
+  // into the gain (the old behaviour) overstated profit.
+  function portfolioTotals(holdings, prices){
+    let totalValue = 0, pricedCost = 0, pricedValue = 0;
+    let pricedCount = 0, missingPriceCount = 0, missingCostCount = 0;
+    const currencies = new Set();
+    (holdings || []).forEach(h => {
+      const info = prices && prices[normalizeTicker(h.ticker)];
+      const price = info && isFinite(info.price) ? info.price : null;
+      const shares = Number(h.shares) || 0;
+      const cost = Number(h.costBasis) || 0;
+      if (price == null){ missingPriceCount++; return; }
+      pricedCount++;
+      if (info.currency) currencies.add(info.currency);
+      totalValue += price * shares;
+      if (cost > 0){ pricedCost += cost * shares; pricedValue += price * shares; }
+      else missingCostCount++;
+    });
+    const gain = pricedCost > 0 ? pricedValue - pricedCost : null;
+    return {
+      totalValue, pricedCost, gain,
+      gainPct: (gain != null && pricedCost > 0) ? (gain / pricedCost) * 100 : null,
+      pricedCount, missingPriceCount, missingCostCount,
+      currencies: [...currencies],
+    };
+  }
+  function todayKey(d){
+    const dt = d || new Date();
+    return dt.getFullYear() + '-' + String(dt.getMonth()+1).padStart(2,'0') + '-' + String(dt.getDate()).padStart(2,'0');
+  }
+  function tryFreeUsedToday(usage, dateKey){
+    if (!usage || usage.date !== dateKey) return 0;
+    return Math.max(0, Number(usage.count) || 0);
+  }
+  // CSV holdings import. Columns are mapped by header name with aliases
+  // (Wealthsimple and other brokers put Name, Currency, Account type etc.
+  // between Symbol and Quantity, so position-based parsing imports
+  // garbage). Quoted fields, embedded commas/newlines and thousands
+  // separators are handled. No header row falls back to the legacy
+  // ticker,shares,cost order. Bad rows are reported, never swallowed;
+  // a blank average cost imports with cost unknown (0) plus a warning,
+  // and a non-numeric cost is a row error.
+  function parseCsvRows(text){
+    const rows = [];
+    let row = [], cell = '', inQuotes = false;
+    const src = String(text || '').replace(/^\uFEFF/, '');
+    for (let i = 0; i < src.length; i++){
+      const ch = src[i];
+      if (inQuotes){
+        if (ch === '"'){
+          if (src[i + 1] === '"'){ cell += '"'; i++; }
+          else inQuotes = false;
+        } else cell += ch;
+      } else if (ch === '"'){
+        if (cell.trim() === ''){ cell = ''; inQuotes = true; }
+        else cell += ch;
+      } else if (ch === ','){
+        row.push(cell); cell = '';
+      } else if (ch === '\n' || ch === '\r'){
+        if (ch === '\r' && src[i + 1] === '\n') i++;
+        row.push(cell); cell = '';
+        if (row.some(c => c.trim() !== '')) rows.push(row);
+        row = [];
+      } else cell += ch;
+    }
+    row.push(cell);
+    if (row.some(c => c.trim() !== '')) rows.push(row);
+    return rows;
+  }
+  const CSV_COLUMN_ALIASES = {
+    ticker: ['symbol', 'ticker', 'security symbol', 'instrument symbol', 'stock symbol', 'security'],
+    shares: ['quantity', 'shares', 'units', 'qty', 'share quantity', 'quantity of shares', 'number of shares', 'shares owned'],
+    costPerShare: ['average cost', 'avg cost', 'avg_cost', 'average price', 'avg price', 'cost per share',
+      'book cost per share', 'average book cost', 'book value per share', 'purchase price', 'price paid', 'unit cost'],
+    costTotal: ['book cost', 'total cost', 'book value', 'total book cost', 'cost basis total', 'total cost basis'],
+    account: ['account type', 'account name', 'account'],
+    currency: ['currency', 'ccy'],
+  };
+  function normalizeCsvHeader(h){
+    return String(h || '').trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  }
+  function mapCsvColumns(headerCells){
+    const map = {};
+    headerCells.forEach((cell, idx) => {
+      const h = normalizeCsvHeader(cell);
+      for (const field of Object.keys(CSV_COLUMN_ALIASES)){
+        if (map[field] == null && CSV_COLUMN_ALIASES[field].includes(h)) map[field] = idx;
+      }
+    });
+    return map;
+  }
+  function parseHoldingsCsv(text){
+    const rows = parseCsvRows(text);
+    const holdings = [], errors = [];
+    if (!rows.length) return { holdings, errors: ['The file is empty.'] };
+    const map = mapCsvColumns(rows[0]);
+    // A data row must have numeric shares in column 2, so a first row
+    // without them is a header row even if its names are unknown aliases.
+    const hasHeader = map.ticker != null || map.shares != null
+      || (rows[0].length >= 2 && !isFinite(cleanNumber(rows[0][1])));
+    let startRow = 0;
+    if (hasHeader){
+      startRow = 1;
+      if (map.ticker == null || map.shares == null){
+        return { holdings, errors: ['Could not find Symbol/Ticker and Quantity/Shares columns in the header row: ' + rows[0].join(', ')] };
+      }
+    }
+    for (let i = startRow; i < rows.length; i++){
+      const cells = rows[i];
+      const get = field => map[field] != null ? cells[map[field]] : undefined;
+      const rawTicker = hasHeader ? get('ticker') : cells[0];
+      const rawShares = hasHeader ? get('shares') : cells[1];
+      let rawCost = hasHeader ? get('costPerShare') : cells[2];
+      const costIsTotal = hasHeader && rawCost == null && map.costTotal != null;
+      if (costIsTotal) rawCost = get('costTotal');
+      const v = validateHoldingInput(rawTicker, rawShares, costIsTotal ? '' : rawCost);
+      if (!v.ok){ errors.push(`Line ${i + 1}: ${v.error}`); continue; }
+      if (costIsTotal){
+        const total = cleanNumber(rawCost);
+        if (isFinite(total) && total >= 0 && v.shares > 0) v.costBasis = total / v.shares;
+        else if (String(rawCost || '').trim() !== ''){ errors.push(`Line ${i + 1}: total cost "${rawCost}" is not a number.`); continue; }
+      }
+      const holding = { ticker: v.ticker, shares: v.shares, costBasis: v.costBasis };
+      if (hasHeader){
+        const account = String(get('account') || '').trim();
+        const currency = String(get('currency') || '').trim().toUpperCase();
+        if (account) holding.account = account;
+        if (/^[A-Z]{3}$/.test(currency)) holding.currency = currency;
+        const costCellPresent = map.costPerShare != null || map.costTotal != null;
+        if (costCellPresent && v.costBasis === 0 && String(rawCost || '').trim() === ''){
+          errors.push(`Line ${i + 1}: ${v.ticker} average cost is blank, imported with cost unknown.`);
+        }
+      }
+      holdings.push(holding);
+    }
+    return { holdings, errors };
+  }
+  // Bulk paste: one holding per line, ticker shares [avg cost] [currency]
+  // [account]. Example: XEQT.TO 25 34.20 TFSA / AAPL 10 185.00 USD RRSP.
+  function parseBulkPaste(text){
+    const holdings = [], errors = [];
+    String(text || '').split(/\r?\n/).forEach((line, i) => {
+      const t = line.trim();
+      if (!t) return;
+      const tokens = t.split(/[\s,;\t]+/).filter(Boolean);
+      if (tokens.length < 2){ errors.push(`Line ${i + 1}: need at least ticker and shares, e.g. XEQT.TO 25 34.20 TFSA.`); return; }
+      let cost = '', currency = '';
+      const accountWords = [];
+      for (const tok of tokens.slice(2)){
+        if (/^(CAD|USD)$/i.test(tok)) currency = tok.toUpperCase();
+        else if (cost === '' && isFinite(cleanNumber(tok))) cost = tok;
+        else accountWords.push(tok);
+      }
+      const v = validateHoldingInput(tokens[0], tokens[1], cost);
+      if (!v.ok){ errors.push(`Line ${i + 1}: ${v.error}`); return; }
+      const holding = { ticker: v.ticker, shares: v.shares, costBasis: v.costBasis };
+      if (accountWords.length) holding.account = accountWords.join(' ');
+      if (currency) holding.currency = currency;
+      holdings.push(holding);
+    });
+    return { holdings, errors };
+  }
+  function holdingsToCsv(holdings){
+    const lines = ['ticker,shares,avg_cost'];
+    (holdings || []).forEach(h => lines.push(`${normalizeTicker(h.ticker)},${Number(h.shares)||0},${Number(h.costBasis)||0}`));
+    return lines.join('\n') + '\n';
+  }
+  // === ARGUS PURE HELPERS END ===
+
+  async function getPlan(){
+    try {
+      const r = await window.storage.get('argus-plan');
+      const plan = r ? JSON.parse(r.value) : null;
+      if (plan && plan.plan === 'pro') return plan;
+    } catch(e){ /* no plan stored yet */ }
+    return { plan: 'free' };
+  }
+  async function isPro(){
+    return (await getPlan()).plan === 'pro';
+  }
+
+  function showUpgradePrompt(reason){
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'argus-dialog-overlay';
+      overlay.innerHTML = `
+        <div class="argus-dialog" style="width:420px;">
+          <div class="argus-dialog-message">
+            <b>${escapeHtml(reason)}</b><br/><br/>
+            Free includes ${ARGUS_PLAN.freePortfolios} portfolio (up to ${ARGUS_PLAN.freeHoldingsPerPortfolio} holdings),
+            ${ARGUS_PLAN.freeDailyAiMessages} free AI messages a day, and unlimited use with your own API key.<br/><br/>
+            Argus Pro (${escapeHtml(ARGUS_PLAN.proPriceLabel)}) will add unlimited portfolios and holdings,
+            a much higher hosted-AI allowance, price/earnings alerts, and dividend calendar.
+            ${ARGUS_PLAN.checkoutUrl ? '' : '<br/><br/>Pro checkout is not live yet — adding your own API key in Settings is free and unlimited today.'}
+          </div>
+          <div class="argus-dialog-actions">
+            <button class="argus-btn-ghost" id="argus-upgrade-close" style="flex:1;">Close</button>
+            <button class="argus-btn-ghost" id="argus-upgrade-key" style="flex:1;">Add my own key</button>
+            ${ARGUS_PLAN.checkoutUrl ? '<button class="argus-btn" id="argus-upgrade-buy" style="flex:1;">Get Pro</button>' : ''}
+          </div>
+        </div>`;
+      document.body.appendChild(overlay);
+      const done = (v) => { document.body.removeChild(overlay); resolve(v); };
+      overlay.querySelector('#argus-upgrade-close').addEventListener('click', () => done(false));
+      overlay.querySelector('#argus-upgrade-key').addEventListener('click', () => { done(false); openSettings(); });
+      const buy = overlay.querySelector('#argus-upgrade-buy');
+      if (buy) buy.addEventListener('click', () => { window.electronAPI.openExternal(ARGUS_PLAN.checkoutUrl); done(true); });
+    });
+  }
+
+  // Returns true if the action may proceed. Existing portfolios/holdings
+  // above the free limit are grandfathered (view/edit still works); only
+  // creating beyond the limit is gated.
+  async function checkPortfolioLimit(){
+    if (await isPro()) return true;
+    const idx = await getIndex();
+    if (idx.length < ARGUS_PLAN.freePortfolios) return true;
+    await showUpgradePrompt(`Free includes ${ARGUS_PLAN.freePortfolios} portfolio.`);
+    return false;
+  }
+  async function checkHoldingLimit(p, isNewTicker){
+    if (!isNewTicker || await isPro()) return true;
+    if ((p.holdings || []).length < ARGUS_PLAN.freeHoldingsPerPortfolio) return true;
+    await showUpgradePrompt(`Free includes up to ${ARGUS_PLAN.freeHoldingsPerPortfolio} holdings per portfolio.`);
+    return false;
+  }
+
+  // ---- Try Free daily cap (client mirror of the worker's enforcement) ----
+  async function getTryFreeUsage(){
+    try {
+      const r = await window.storage.get('tryfree-usage');
+      return r ? JSON.parse(r.value) : null;
+    } catch(e){ return null; }
+  }
+  async function setTryFreeUsage(count){
+    await window.storage.set('tryfree-usage', JSON.stringify({ date: todayKey(), count }));
+  }
+  // Single gate for every Try Free AI call: check the cap before spending,
+  // count the attempt, refund on a pure network failure, and translate a
+  // server-side limit answer into the upgrade prompt.
+  async function aiChatCompletionGuarded(cfg, messages){
+    if (!cfg || cfg.provider !== 'TryFree'){
+      return window.electronAPI.aiChatCompletion(cfg, messages);
+    }
+    const used = tryFreeUsedToday(await getTryFreeUsage(), todayKey());
+    if (used >= ARGUS_PLAN.freeDailyAiMessages){
+      await showUpgradePrompt(`You've used today's ${ARGUS_PLAN.freeDailyAiMessages} free AI messages. They reset tomorrow.`);
+      return { ok:false, text:'', limitReached:true, error:'Daily free message limit reached. Add your own API key in Settings for unlimited use, or come back tomorrow.' };
+    }
+    await setTryFreeUsage(used + 1);
+    const result = await window.electronAPI.aiChatCompletion(cfg, messages);
+    if (!result.ok && result.limitReached){
+      await setTryFreeUsage(ARGUS_PLAN.freeDailyAiMessages);
+      await showUpgradePrompt(`You've used today's ${ARGUS_PLAN.freeDailyAiMessages} free AI messages. They reset tomorrow.`);
+    } else if (!result.ok && result.status === 0){
+      // Network failure — the worker never saw it, don't charge the user.
+      await setTryFreeUsage(used);
+    }
+    return result;
+  }
+
   function escapeHtml(str){
     const d = document.createElement('div');
     d.textContent = str == null ? "" : String(str);
@@ -538,7 +892,18 @@
   async function getPortfolio(id){
     try {
       const r = await window.storage.get('portfolio:'+id, false);
-      return r ? JSON.parse(r.value) : null;
+      if (!r) return null;
+      const p = JSON.parse(r.value);
+      if (!p || typeof p !== 'object') return null;
+      p.holdings = Array.isArray(p.holdings) ? p.holdings.map(h => ({
+        ticker: normalizeTicker(h.ticker),
+        shares: Number(h.shares) || 0,
+        costBasis: Number(h.costBasis) || 0,
+      })).filter(h => h.ticker) : [];
+      p.prices = (p.prices && typeof p.prices === 'object') ? p.prices : {};
+      p.name = p.name || 'Portfolio';
+      p.createdAt = p.createdAt || '';
+      return p;
     } catch(e){ return null; }
   }
   async function setPortfolio(p){
@@ -694,8 +1059,14 @@
   }
 
   async function createPortfolioFlow(){
+    if (!(await checkPortfolioLimit())) return;
     const name = await showPrompt("Name this portfolio:", "e.g. Tech Growth");
     if (!name) return;
+    const existingIdx = await getIndex();
+    if (existingIdx.some(x => x.name.trim().toLowerCase() === name.trim().toLowerCase())){
+      await showAlert(`You already have a portfolio called "${name.trim()}". Pick a different name.`);
+      return;
+    }
     const p = { id: uid(), name: name.trim(), createdAt: new Date().toLocaleDateString(), holdings: [], lastUpdate: null };
     await setPortfolio(p);
     const idx = await getIndex();
@@ -906,11 +1277,11 @@ Produce the JSON research note now, based on the above.`;
       let parsed = null;
       let lastErr = null;
       for (let attempt = 0; attempt < 3; attempt++){
-        const result = await window.electronAPI.aiChatCompletion(
+        const result = await aiChatCompletionGuarded(
           { ...cfg, system_prompt: systemPrompt },
           [{ role: 'user', content: userPrompt }]
         );
-        if (!result.ok){ lastErr = new Error(result.error || 'Request failed.'); continue; }
+        if (!result.ok){ lastErr = new Error(result.error || 'Request failed.'); break; }
         try { parsed = extractJson(result.text); lastErr = null; break; }
         catch (e){ lastErr = e; }
       }
@@ -1056,11 +1427,11 @@ Produce the JSON list now, based on the above.`;
       let parsed = null;
       let lastErr = null;
       for (let attempt = 0; attempt < 3; attempt++){
-        const result = await window.electronAPI.aiChatCompletion(
+        const result = await aiChatCompletionGuarded(
           { ...cfg, system_prompt: systemPrompt },
           [{ role: 'user', content: userPrompt }]
         );
-        if (!result.ok){ lastErr = new Error(result.error || 'Request failed.'); continue; }
+        if (!result.ok){ lastErr = new Error(result.error || 'Request failed.'); break; }
         try { parsed = extractJson(result.text); lastErr = null; break; }
         catch (e){ lastErr = e; }
       }
@@ -1083,12 +1454,28 @@ Produce the JSON list now, based on the above.`;
     `;
     const idx = await getIndex();
     const grid = document.getElementById('argus-pf-grid');
-    grid.innerHTML = idx.map(p => `
-      <div class="argus-portfolio-card" data-id="${p.id}">
-        <div class="argus-card-title">${escapeHtml(p.name)}</div>
-        <div class="argus-card-meta">${p.holdingCount || 0} holdings</div>
-      </div>
-    `).join('') + `<div class="argus-portfolio-card argus-portfolio-new" id="argus-new-pf-card">+ New Portfolio</div>`;
+    const cards = [];
+    for (const entry of idx){
+      const full = await getPortfolio(entry.id);
+      let meta = `${entry.holdingCount || 0} holdings`;
+      if (full && full.holdings.length){
+        const t = portfolioTotals(full.holdings, full.prices);
+        if (t.pricedCount){
+          meta += ` · $${t.totalValue.toLocaleString(undefined,{maximumFractionDigits:0})}`;
+          if (t.gain != null) meta += ` · ${t.gain>=0?'+':''}$${t.gain.toFixed(0)} (${t.gainPct.toFixed(1)}%)`;
+        } else {
+          meta += ' · prices not fetched yet';
+        }
+      }
+      cards.push(`
+      <div class="argus-portfolio-card" data-id="${entry.id}">
+        <div class="argus-card-title">${escapeHtml(entry.name)}</div>
+        <div class="argus-card-meta">${escapeHtml(meta)}</div>
+      </div>`);
+    }
+    grid.innerHTML = (idx.length ? cards.join('') :
+      `<div class="argus-empty-mini" style="grid-column:1/-1;">No portfolios yet. Create one, add your holdings with shares and average cost, and Argus tracks value and gain/loss for you.</div>`)
+      + `<div class="argus-portfolio-card argus-portfolio-new" id="argus-new-pf-card">+ New Portfolio</div>`;
 
     grid.querySelectorAll('.argus-portfolio-card[data-id]').forEach(c => {
       c.addEventListener('click', () => navigate('portfolio-detail', { activePortfolioId: c.getAttribute('data-id') }));
@@ -1101,9 +1488,11 @@ Produce the JSON list now, based on the above.`;
 
   function buildAllocationDonut(holdings, prices){
     const sizeOf = (h) => {
-      const priceInfo = prices && prices[h.ticker];
-      if (priceInfo && h.shares) return priceInfo.price * h.shares;
-      return Number(h.shares) || 0;
+      const priceInfo = prices && prices[normalizeTicker(h.ticker)];
+      const shares = Number(h.shares) || 0;
+      if (priceInfo && isFinite(priceInfo.price) && shares) return priceInfo.price * shares;
+      if (Number(h.costBasis) > 0 && shares) return Number(h.costBasis) * shares;
+      return 0;
     };
     const total = holdings.reduce((s,h) => s + sizeOf(h), 0);
     if (!holdings.length || total <= 0){
@@ -1116,7 +1505,7 @@ Produce the JSON list now, based on the above.`;
       const len = frac * circumference;
       const rotation = (acc / circumference) * 360 - 90;
       acc += len;
-      return { ticker: h.ticker, color: DONUT_PALETTE[i % DONUT_PALETTE.length], len, gap: circumference - len, rotation };
+      return { ticker: h.ticker, pct: frac * 100, color: DONUT_PALETTE[i % DONUT_PALETTE.length], len, gap: circumference - len, rotation };
     });
     const circles = slices.map(s => `
       <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${s.color}" stroke-width="15"
@@ -1125,7 +1514,7 @@ Produce the JSON list now, based on the above.`;
     const legend = slices.map(s => `
       <div style="display:flex;align-items:center;gap:6px;">
         <span style="width:9px;height:9px;border-radius:2px;background:${s.color};display:inline-block;flex-shrink:0;"></span>
-        <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--paper-dim);">${escapeHtml(s.ticker)}</span>
+        <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--paper-dim);">${escapeHtml(s.ticker)} ${s.pct.toFixed(1)}%</span>
       </div>
     `).join('');
     return `
@@ -1142,77 +1531,232 @@ Produce the JSON list now, based on the above.`;
       viewRoot.innerHTML = `<div class="argus-empty">Portfolio not found.</div>`;
       return;
     }
+    let editingIndex = -1;
 
     viewRoot.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:10px;margin-bottom:6px;">
         <div class="argus-company">${escapeHtml(p.name)}</div>
         <div>
           <button class="argus-btn-ghost" id="argus-back-pf">← All Portfolios</button>
+          <button class="argus-btn-ghost" id="argus-rename-pf">Rename</button>
           <button class="argus-btn-ghost" id="argus-delete-pf" style="color:var(--red);border-color:var(--red);">Delete</button>
         </div>
       </div>
       <div class="argus-context-line">${p.holdings.length} holdings · created ${escapeHtml(p.createdAt)}</div>
 
-      ${buildAllocationDonut(p.holdings, p.prices)}
+      <div id="argus-donut-container">${buildAllocationDonut(p.holdings, p.prices)}</div>
 
       <div id="argus-portfolio-value" style="margin-bottom:10px;"></div>
+      <div id="argus-prices-status" style="margin-bottom:10px;"></div>
 
       <table class="argus-table" id="argus-holdings-table">
-        <thead><tr><th>Ticker</th><th>Shares</th><th>Avg Cost</th><th>Price</th><th>Value</th><th>Gain/Loss</th><th></th></tr></thead>
+        <thead><tr><th>Ticker</th><th>Shares</th><th>Avg Cost</th><th>Price</th><th>Day</th><th>Value</th><th>Weight</th><th>Gain/Loss</th><th></th></tr></thead>
         <tbody id="argus-holdings-tbody"></tbody>
       </table>
 
-      <button class="argus-btn-ghost" id="argus-refresh-prices-btn" style="margin-bottom:20px;">Refresh Prices</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;">
+        <button class="argus-btn-ghost" id="argus-refresh-prices-btn">Refresh Prices</button>
+        <button class="argus-btn-ghost" id="argus-export-csv-btn">Export CSV</button>
+        <button class="argus-btn-ghost" id="argus-import-csv-btn">Import CSV</button>
+        <input type="file" id="argus-import-csv-file" accept=".csv,text/csv" style="display:none;" />
+        <button class="argus-btn-ghost" id="argus-paste-btn">Paste Holdings</button>
+      </div>
+      <div id="argus-paste-box" style="display:none;margin-bottom:20px;">
+        <div style="color:var(--paper-dim);font-size:13px;margin-bottom:6px;">One holding per line: ticker shares avg-cost account. Example: XEQT.TO 25 34.20 TFSA</div>
+        <textarea class="argus-input" id="argus-paste-text" rows="5" style="width:100%;box-sizing:border-box;" placeholder="XEQT.TO 25 34.20 TFSA&#10;AAPL 10 185.00 USD RRSP"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <button class="argus-btn" id="argus-paste-import-btn">Import Pasted</button>
+          <button class="argus-btn-ghost" id="argus-paste-cancel-btn">Cancel</button>
+        </div>
+      </div>
 
       <div class="argus-add-row">
-        <div class="argus-field"><label class="argus-label">Ticker</label><input class="argus-input" id="argus-add-ticker" placeholder="AAPL"/></div>
-        <div class="argus-field"><label class="argus-label">Shares</label><input class="argus-input" id="argus-add-shares" type="number" placeholder="10"/></div>
-        <div class="argus-field"><label class="argus-label">Avg Cost ($)</label><input class="argus-input" id="argus-add-cost" type="number" placeholder="150.00"/></div>
+        <div class="argus-field"><label class="argus-label">Ticker</label><input class="argus-input" id="argus-add-ticker" placeholder="AAPL or SHOP.TO"/></div>
+        <div class="argus-field"><label class="argus-label">Shares</label><input class="argus-input" id="argus-add-shares" type="number" step="any" min="0" placeholder="10"/></div>
+        <div class="argus-field"><label class="argus-label">Avg Cost ($)</label><input class="argus-input" id="argus-add-cost" type="number" step="any" min="0" placeholder="150.00"/></div>
         <button class="argus-btn" id="argus-add-holding-btn">Add Holding</button>
+        <button class="argus-btn-ghost" id="argus-cancel-edit-btn" style="display:none;">Cancel</button>
       </div>
+      <div id="argus-add-error" style="margin:-12px 0 18px;"></div>
 
       <button class="argus-btn" id="argus-get-updates-btn">Get Updates</button>
       <button class="argus-btn-ghost" id="argus-finance-btn" style="margin-left:8px;">Finance Metrics</button>
       <div id="argus-pf-updates" style="margin-top:20px;"></div>
     `;
 
-    const donutWrap = document.getElementById('argus-donut-wrap');
-    if (donutWrap) requestAnimationFrame(() => requestAnimationFrame(() => donutWrap.classList.add('in')));
+    const animateDonut = () => {
+      const donutWrap = document.getElementById('argus-donut-wrap');
+      if (donutWrap) requestAnimationFrame(() => requestAnimationFrame(() => donutWrap.classList.add('in')));
+    };
+    animateDonut();
 
-    renderHoldingsTable(p);
+    const addBtn = document.getElementById('argus-add-holding-btn');
+    const cancelBtn = document.getElementById('argus-cancel-edit-btn');
+    const addError = document.getElementById('argus-add-error');
+    const setEditing = (i) => {
+      editingIndex = i;
+      addBtn.textContent = i >= 0 ? 'Save Holding' : 'Add Holding';
+      cancelBtn.style.display = i >= 0 ? '' : 'none';
+      if (i >= 0){
+        const h = p.holdings[i];
+        document.getElementById('argus-add-ticker').value = h.ticker;
+        document.getElementById('argus-add-shares').value = h.shares;
+        document.getElementById('argus-add-cost').value = h.costBasis || '';
+      } else {
+        document.getElementById('argus-add-ticker').value = '';
+        document.getElementById('argus-add-shares').value = '';
+        document.getElementById('argus-add-cost').value = '';
+      }
+    };
+    cancelBtn.addEventListener('click', () => { addError.innerHTML = ''; setEditing(-1); });
+
+    renderHoldingsTable(p, setEditing);
 
     document.getElementById('argus-back-pf').addEventListener('click', () => navigate('portfolios'));
+    document.getElementById('argus-rename-pf').addEventListener('click', async () => {
+      const name = await showPrompt('Rename this portfolio:', p.name);
+      if (!name || name.trim() === p.name) return;
+      const idx = await getIndex();
+      if (idx.some(x => x.id !== p.id && x.name.trim().toLowerCase() === name.trim().toLowerCase())){
+        await showAlert(`You already have a portfolio called "${name.trim()}".`);
+        return;
+      }
+      p.name = name.trim();
+      await persistPortfolio(p);
+      renderPortfolioDetail(id);
+    });
     document.getElementById('argus-delete-pf').addEventListener('click', async () => {
       if (!(await showConfirm(`Delete "${p.name}"? This can't be undone.`))) return;
       await deletePortfolioStorage(id);
       navigate('portfolios');
     });
 
-    document.getElementById('argus-add-holding-btn').addEventListener('click', async () => {
-      const t = document.getElementById('argus-add-ticker').value.trim().toUpperCase();
-      const shares = Number(document.getElementById('argus-add-shares').value) || 0;
-      const costBasis = Number(document.getElementById('argus-add-cost').value) || 0;
-      if (!t) return;
-      p.holdings.push({ ticker: t, shares, costBasis });
+    addBtn.addEventListener('click', async () => {
+      const v = validateHoldingInput(
+        document.getElementById('argus-add-ticker').value,
+        document.getElementById('argus-add-shares').value,
+        document.getElementById('argus-add-cost').value
+      );
+      if (!v.ok){
+        addError.innerHTML = `<span style="color:var(--red);font-size:13px;">${escapeHtml(v.error)}</span>`;
+        return;
+      }
+      addError.innerHTML = '';
+      if (editingIndex >= 0){
+        // Editing replaces the row; if the new ticker collides with another
+        // row, merge into that row instead of duplicating.
+        const others = p.holdings.filter((_, i) => i !== editingIndex);
+        const clash = others.some(h => normalizeTicker(h.ticker) === v.ticker);
+        if (clash){
+          p.holdings = mergeHolding(others, v).holdings;
+        } else {
+          p.holdings[editingIndex] = { ticker: v.ticker, shares: v.shares, costBasis: v.costBasis };
+        }
+        setEditing(-1);
+      } else {
+        const isNew = !p.holdings.some(h => normalizeTicker(h.ticker) === v.ticker);
+        if (!(await checkHoldingLimit(p, isNew))) return;
+        p.holdings = mergeHolding(p.holdings, v).holdings;
+        setEditing(-1);
+      }
       await persistPortfolio(p);
       renderPortfolioDetail(id);
     });
 
-    document.getElementById('argus-refresh-prices-btn').addEventListener('click', async () => {
+    // Refresh prices, merging into the last known prices: a failed ticker
+    // keeps its old price (labelled by the as-of time) instead of blanking
+    // the whole portfolio, and failures are reported by name.
+    async function refreshPrices(silent){
       const btn = document.getElementById('argus-refresh-prices-btn');
-      btn.disabled = true;
-      btn.textContent = 'Refreshing…';
-      try {
-        const tickers = p.holdings.map(h => h.ticker);
-        const prices = await window.electronAPI.getStockPrices(tickers);
-        p.prices = prices;
-        p.pricesFetchedAt = new Date().toLocaleString();
-        await persistPortfolio(p);
-        renderHoldingsTable(p);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Refresh Prices';
+      const status = document.getElementById('argus-prices-status');
+      if (!p.holdings.length){
+        if (!silent && status) status.innerHTML = `<span class="argus-provider-note" style="display:inline-block;">Add a holding first, then refresh prices.</span>`;
+        return;
       }
+      if (btn){ btn.disabled = true; btn.textContent = 'Refreshing…'; }
+      try {
+        const tickers = [...new Set(p.holdings.map(h => normalizeTicker(h.ticker)))];
+        const fresh = await window.electronAPI.getStockPrices(tickers);
+        const failed = [];
+        let gotAny = false;
+        tickers.forEach(t => {
+          if (fresh && fresh[t] && isFinite(fresh[t].price)){
+            p.prices[t] = fresh[t];
+            gotAny = true;
+          } else {
+            failed.push(t);
+          }
+        });
+        p.pricesAttemptedAt = Date.now();
+        if (gotAny) p.pricesFetchedAt = new Date().toLocaleString();
+        await persistPortfolio(p);
+        if (app.view === 'portfolio-detail' && app.activePortfolioId === p.id){
+          const donutBox = document.getElementById('argus-donut-container');
+          if (donutBox) donutBox.innerHTML = buildAllocationDonut(p.holdings, p.prices);
+          animateDonut();
+          renderHoldingsTable(p, setEditing);
+          const status2 = document.getElementById('argus-prices-status');
+          if (status2){
+            status2.innerHTML = failed.length
+              ? `<span style="color:var(--amber);font-size:13px;">Couldn't fetch ${failed.map(escapeHtml).join(', ')} — check the ticker (Canadian listings need .TO, e.g. SHOP.TO). Showing last known prices for those.</span>`
+              : '';
+          }
+        }
+      } catch (e) {
+        const status2 = document.getElementById('argus-prices-status');
+        if (status2) status2.innerHTML = `<span style="color:var(--red);font-size:13px;">Price refresh failed — check your connection and try again. Showing last known prices.</span>`;
+      } finally {
+        const btn2 = document.getElementById('argus-refresh-prices-btn');
+        if (btn2){ btn2.disabled = false; btn2.textContent = 'Refresh Prices'; }
+      }
+    }
+    document.getElementById('argus-refresh-prices-btn').addEventListener('click', () => refreshPrices(false));
+
+    // Auto-refresh on open when prices are missing or older than 15 minutes,
+    // so the portfolio never silently shows stale numbers as current.
+    const stale = !p.pricesFetchedAt || !p.pricesAttemptedAt || (Date.now() - p.pricesAttemptedAt > 15 * 60 * 1000);
+    if (p.holdings.length && stale) refreshPrices(true);
+
+    document.getElementById('argus-export-csv-btn').addEventListener('click', () => {
+      const blob = new Blob([holdingsToCsv(p.holdings)], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = p.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase() + '-holdings.csv';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+    const importFile = document.getElementById('argus-import-csv-file');
+    document.getElementById('argus-import-csv-btn').addEventListener('click', () => importFile.click());
+    async function importParsedHoldings(parsed){
+      const { holdings, errors } = parsed;
+      let added = 0, blocked = 0;
+      for (const h of holdings){
+        const isNew = !p.holdings.some(x => normalizeTicker(x.ticker) === h.ticker
+          && (!x.account || !h.account || String(x.account).toLowerCase() === String(h.account).toLowerCase()));
+        if (isNew && !(await isPro()) && p.holdings.length >= ARGUS_PLAN.freeHoldingsPerPortfolio){ blocked++; continue; }
+        p.holdings = mergeHolding(p.holdings, h).holdings;
+        added++;
+      }
+      await persistPortfolio(p);
+      const notes = [];
+      if (added) notes.push(`Imported ${added} holding${added === 1 ? '' : 's'}.`);
+      if (blocked) notes.push(`${blocked} skipped, Free limit is ${ARGUS_PLAN.freeHoldingsPerPortfolio} holdings per portfolio.`);
+      if (errors.length) notes.push(errors.slice(0, 3).join(' '));
+      await showAlert(notes.join(' ') || 'Nothing to import. CSV needs Symbol and Quantity columns, or paste lines like XEQT.TO 25 34.20 TFSA.');
+      renderPortfolioDetail(id);
+    }
+    importFile.addEventListener('change', async () => {
+      const file = importFile.files && importFile.files[0];
+      if (!file) return;
+      await importParsedHoldings(parseHoldingsCsv(await file.text()));
+    });
+    const pasteBox = document.getElementById('argus-paste-box');
+    document.getElementById('argus-paste-btn').addEventListener('click', () => {
+      pasteBox.style.display = pasteBox.style.display === 'none' ? '' : 'none';
+    });
+    document.getElementById('argus-paste-cancel-btn').addEventListener('click', () => { pasteBox.style.display = 'none'; });
+    document.getElementById('argus-paste-import-btn').addEventListener('click', async () => {
+      await importParsedHoldings(parseBulkPaste(document.getElementById('argus-paste-text').value));
     });
 
     if (p.lastUpdate){
@@ -1224,51 +1768,65 @@ Produce the JSON list now, based on the above.`;
     document.getElementById('argus-get-updates-btn').addEventListener('click', () => getPortfolioUpdates(p));
   }
 
-  function renderHoldingsTable(p){
+  function renderHoldingsTable(p, onEdit){
     const tbody = document.getElementById('argus-holdings-tbody');
     const valueLine = document.getElementById('argus-portfolio-value');
     if (!tbody) return;
 
     const prices = p.prices || {};
-    let totalValue = 0, totalCost = 0, anyPriced = false;
+    const totals = portfolioTotals(p.holdings, prices);
+    const money = (v, cur) => (cur && cur !== 'USD' ? cur + ' ' : '$') + v.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2});
 
     tbody.innerHTML = p.holdings.map((h, i) => {
-      const priceInfo = prices[h.ticker];
-      const price = priceInfo ? priceInfo.price : null;
+      const priceInfo = prices[normalizeTicker(h.ticker)];
+      const price = priceInfo && isFinite(priceInfo.price) ? priceInfo.price : null;
       const shares = Number(h.shares) || 0;
       const cost = Number(h.costBasis) || 0;
       const value = price != null ? price * shares : null;
-      const gain = (price != null && cost) ? (price - cost) * shares : null;
-      const gainPct = (price != null && cost) ? ((price - cost) / cost) * 100 : null;
-      if (value != null){ totalValue += value; anyPriced = true; }
-      if (cost && shares){ totalCost += cost * shares; }
-
+      const gain = (price != null && cost > 0) ? (price - cost) * shares : null;
+      const gainPct = (price != null && cost > 0) ? ((price - cost) / cost) * 100 : null;
+      const weight = (value != null && totals.totalValue > 0) ? (value / totals.totalValue) * 100 : null;
+      const day = priceInfo && isFinite(priceInfo.dayChangePct) ? priceInfo.dayChangePct : null;
       const gainColor = gain == null ? 'var(--paper-dim)' : gain >= 0 ? 'var(--green)' : 'var(--red)';
+      const dayColor = day == null ? 'var(--paper-dim)' : day >= 0 ? 'var(--green)' : 'var(--red)';
+      const cur = priceInfo && priceInfo.currency;
       return `
         <tr>
           <td>${escapeHtml(h.ticker)}</td>
           <td>${shares || '—'}</td>
-          <td>${cost ? '$' + cost.toFixed(2) : '—'}</td>
-          <td>${price != null ? '$' + price.toFixed(2) : '—'}</td>
-          <td>${value != null ? '$' + value.toLocaleString(undefined,{maximumFractionDigits:0}) : '—'}</td>
-          <td style="color:${gainColor};">${gain != null ? (gain >= 0 ? '+' : '') + '$' + gain.toFixed(2) + ' (' + gainPct.toFixed(1) + '%)' : '—'}</td>
-          <td><span data-i="${i}" class="argus-remove-holding" style="cursor:pointer;color:var(--paper-dim);">remove</span></td>
+          <td>${cost ? money(cost, cur) : '—'}</td>
+          <td>${price != null ? money(price, cur) : '—'}</td>
+          <td style="color:${dayColor};">${day != null ? (day >= 0 ? '+' : '') + day.toFixed(2) + '%' : '—'}</td>
+          <td>${value != null ? money(value, cur) : '—'}</td>
+          <td>${weight != null ? weight.toFixed(1) + '%' : '—'}</td>
+          <td style="color:${gainColor};">${gain != null ? (gain >= 0 ? '+' : '-') + money(Math.abs(gain), cur) + ' (' + (gainPct >= 0 ? '+' : '') + gainPct.toFixed(1) + '%)' : '—'}</td>
+          <td style="white-space:nowrap;"><span data-i="${i}" class="argus-edit-holding" style="cursor:pointer;color:var(--paper-dim);margin-right:10px;">edit</span><span data-i="${i}" class="argus-remove-holding" style="cursor:pointer;color:var(--paper-dim);">remove</span></td>
         </tr>
       `;
-    }).join('') || `<tr><td colspan="7" style="color:var(--paper-dim);">No holdings yet.</td></tr>`;
+    }).join('') || `<tr><td colspan="9" style="color:var(--paper-dim);">No holdings yet. Add your first position below — ticker, shares, and what you paid per share.</td></tr>`;
 
-    if (anyPriced){
-      const totalGain = totalValue - totalCost;
-      const totalGainPct = totalCost ? (totalGain / totalCost) * 100 : 0;
-      const gainColor = totalGain >= 0 ? 'var(--green)' : 'var(--red)';
-      valueLine.innerHTML = `<span style="font-family:var(--font-mono);font-size:13px;">Total value: <b>$${totalValue.toLocaleString(undefined,{maximumFractionDigits:0})}</b>${totalCost ? ` · <span style="color:${gainColor};">${totalGain>=0?'+':''}$${totalGain.toFixed(2)} (${totalGainPct.toFixed(1)}%)</span>` : ''} ${p.pricesFetchedAt ? `<span style="color:var(--paper-dim);"> · as of ${escapeHtml(p.pricesFetchedAt)}</span>` : ''}</span>`;
-    } else {
+    if (totals.pricedCount){
+      const gainColor = totals.gain == null ? 'var(--paper-dim)' : totals.gain >= 0 ? 'var(--green)' : 'var(--red)';
+      const warnings = [];
+      if (totals.missingPriceCount) warnings.push(`${totals.missingPriceCount} holding${totals.missingPriceCount===1?'':'s'} without a price (excluded)`);
+      if (totals.missingCostCount) warnings.push(`${totals.missingCostCount} without avg cost (excluded from gain/loss)`);
+      if (totals.currencies.length > 1) warnings.push(`mixed currencies (${totals.currencies.join(', ')}) summed without conversion`);
+      valueLine.innerHTML = `<span style="font-family:var(--font-mono);font-size:13px;">Total value: <b>$${totals.totalValue.toLocaleString(undefined,{maximumFractionDigits:0})}</b>${totals.gain != null ? ` · <span style="color:${gainColor};">${totals.gain>=0?'+':'-'}$${Math.abs(totals.gain).toFixed(2)} (${totals.gainPct>=0?'+':''}${totals.gainPct.toFixed(1)}%)</span>` : ''} ${p.pricesFetchedAt ? `<span style="color:var(--paper-dim);"> · prices as of ${escapeHtml(p.pricesFetchedAt)} (may be delayed)</span>` : ''}${warnings.length ? `<br/><span style="color:var(--amber);font-size:12px;">${escapeHtml(warnings.join(' · '))}</span>` : ''}</span>`;
+    } else if (p.holdings.length) {
       valueLine.innerHTML = `<span class="argus-provider-note" style="display:inline-block;">No prices yet — click Refresh Prices to fetch current values.</span>`;
+    } else {
+      valueLine.innerHTML = '';
     }
 
-    tbody.parentElement.parentElement.querySelectorAll('.argus-remove-holding').forEach(el => {
+    const table = tbody.parentElement.parentElement;
+    table.querySelectorAll('.argus-edit-holding').forEach(el => {
+      el.addEventListener('click', () => { if (onEdit) onEdit(Number(el.getAttribute('data-i'))); });
+    });
+    table.querySelectorAll('.argus-remove-holding').forEach(el => {
       el.addEventListener('click', async () => {
         const i = Number(el.getAttribute('data-i'));
+        const h = p.holdings[i];
+        if (!(await showConfirm(`Remove ${h ? h.ticker : 'this holding'} from "${p.name}"?`))) return;
         p.holdings.splice(i, 1);
         await persistPortfolio(p);
         renderPortfolioDetail(p.id);
@@ -1280,7 +1838,12 @@ Produce the JSON list now, based on the above.`;
     await setPortfolio(p);
     const idx = await getIndex();
     const entry = idx.find(x => x.id === p.id);
-    if (entry) entry.holdingCount = p.holdings.length;
+    if (entry){
+      entry.holdingCount = p.holdings.length;
+      entry.name = p.name;
+    } else {
+      idx.push({ id: p.id, name: p.name, holdingCount: p.holdings.length });
+    }
     await setIndex(idx);
   }
 
@@ -1330,7 +1893,7 @@ Keep it concise given limited output length.`;
       if (!cfg.api_key && cfg.provider !== 'Ollama' && cfg.provider !== 'g4f' && cfg.provider !== 'TryFree'){
         throw new Error(`No API key set for ${cfg.provider}. Open Settings to add one.`);
       }
-      const result = await window.electronAPI.aiChatCompletion(
+      const result = await aiChatCompletionGuarded(
         { ...cfg, system_prompt: systemPrompt },
         [{ role: 'user', content: userPrompt }]
       );
@@ -1969,16 +2532,66 @@ Keep it concise given limited output length.`;
     workingConfig.stream = fStream.value === 'on';
   }
 
+  async function refreshPlanStatus(){
+    const el = document.getElementById('argus-plan-status');
+    if (!el) return;
+    const plan = await getPlan();
+    if (plan.plan === 'pro'){
+      el.textContent = 'Argus Pro — unlimited portfolios and holdings. Thank you for supporting Argus.';
+      return;
+    }
+    const used = tryFreeUsedToday(await getTryFreeUsage(), todayKey());
+    el.textContent = `Free plan — ${ARGUS_PLAN.freePortfolios} portfolio (up to ${ARGUS_PLAN.freeHoldingsPerPortfolio} holdings), ${used}/${ARGUS_PLAN.freeDailyAiMessages} free AI messages used today. Your own API key = unlimited AI. Pro (${ARGUS_PLAN.proPriceLabel}) adds unlimited portfolios/holdings, more hosted AI, alerts and dividend calendar.`;
+  }
+
   async function openSettings(){
     workingConfig = await getAiConfig();
     syncFieldsFromConfig();
     testResultEl.innerHTML = '';
     settingsOverlay.classList.add('open');
+    refreshPlanStatus();
     await populateModelDropdown();
   }
   function closeSettings(){ settingsOverlay.classList.remove('open'); }
 
   document.getElementById('argus-settings-open').addEventListener('click', openSettings);
+  document.getElementById('argus-upgrade-btn').addEventListener('click', () => {
+    showUpgradePrompt('Argus Pro');
+  });
+  document.getElementById('argus-license-activate').addEventListener('click', async () => {
+    const key = document.getElementById('argus-license-key').value.trim();
+    const out = document.getElementById('argus-license-result');
+    if (!key){
+      out.innerHTML = `<div class="argus-provider-note">Paste the license key from your purchase email first.</div>`;
+      return;
+    }
+    if (!ARGUS_PLAN.licenseValidationUrl){
+      // Honest plumbing: no fake unlock. Once the payment account exists,
+      // set ARGUS_PLAN.licenseValidationUrl and this activates for real.
+      out.innerHTML = `<div class="argus-provider-note">License activation is not live yet — Pro checkout is coming soon. Your key was not saved.</div>`;
+      return;
+    }
+    out.innerHTML = `<div class="argus-provider-note">Checking license…</div>`;
+    try {
+      const resp = await window.electronAPI.httpRequest({
+        url: ARGUS_PLAN.licenseValidationUrl,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ licenseKey: key, deviceId: await getDeviceId() })
+      });
+      if (resp.ok && resp.json && resp.json.ok){
+        await window.storage.set('argus-plan', JSON.stringify({
+          plan: 'pro', licenseKey: key, validatedAt: new Date().toISOString()
+        }));
+        out.innerHTML = `<div class="argus-provider-note" style="border-color:var(--green);color:var(--green);">Pro activated. Unlimited portfolios and holdings unlocked.</div>`;
+        refreshPlanStatus();
+      } else {
+        out.innerHTML = `<div class="argus-provider-note" style="border-color:var(--red);color:var(--red);">That license key was not accepted. Check the key from your purchase email.</div>`;
+      }
+    } catch (e) {
+      out.innerHTML = `<div class="argus-provider-note" style="border-color:var(--red);color:var(--red);">Couldn't reach the license server — check your connection and try again.</div>`;
+    }
+  });
   document.getElementById('argus-settings-close').addEventListener('click', closeSettings);
   settingsOverlay.addEventListener('click', (e) => { if (e.target === settingsOverlay) closeSettings(); });
 
@@ -2090,7 +2703,7 @@ ${readLines.length ? readLines.join('\n') : '(none yet)'}`;
       input_schema: { type:"object", properties:{
         portfolio_name:{ type:"string", description:"Name of the portfolio" },
         ticker:{ type:"string", description:"Stock ticker symbol" },
-        shares:{ type:"number", description:"Number of shares" },
+        shares:{ type:"number", description:"Number of shares to ADD to the position (fractions OK). Required — ask the user if they didn't say." },
         cost_basis:{ type:"number", description:"Average price paid per share, in dollars" }
       }, required:["portfolio_name","ticker"] }
     },
@@ -2137,15 +2750,17 @@ ${readLines.length ? readLines.join('\n') : '(none yet)'}`;
   }
 
   async function execAddHolding(input){
-    const ticker = (input.ticker || '').toUpperCase().trim();
-    const shares = Number(input.shares) || 0;
-    const costBasis = Number(input.cost_basis) || 0;
     const portfolioName = (input.portfolio_name || 'Portfolio').trim();
-    if (!ticker) return { actionText:"Couldn't add holding — no ticker given.", result:{ success:false, error:"missing ticker" } };
+    const v = validateHoldingInput(input.ticker, input.shares, input.cost_basis);
+    if (!v.ok) return { actionText:`Couldn't add holding — ${v.error}`, result:{ success:false, error:v.error } };
+    const { ticker, shares, costBasis } = v;
 
     let match = await findPortfolioByName(portfolioName);
     let p;
     if (!match){
+      if (!(await checkPortfolioLimit())){
+        return { actionText:'Free plan portfolio limit reached — upgrade prompt shown.', result:{ success:false, error:'free portfolio limit' } };
+      }
       p = { id: uid(), name: portfolioName, createdAt: new Date().toLocaleDateString(), holdings: [], lastUpdate: null };
       await setPortfolio(p);
       const idx = await getIndex();
@@ -2155,18 +2770,20 @@ ${readLines.length ? readLines.join('\n') : '(none yet)'}`;
       p = await getPortfolio(match.id);
     }
 
-    const existing = p.holdings.find(h => h.ticker === ticker);
-    if (existing){
-      if (shares) existing.shares = shares;
-      if (costBasis) existing.costBasis = costBasis;
-    } else {
-      p.holdings.push({ ticker, shares, costBasis });
+    const isNew = !p.holdings.some(h => normalizeTicker(h.ticker) === ticker);
+    if (!(await checkHoldingLimit(p, isNew))){
+      return { actionText:'Free plan holdings limit reached — upgrade prompt shown.', result:{ success:false, error:'free holdings limit' } };
     }
+    // "Add 5 NVDA" adds to the position (weighted average cost), it does
+    // not replace the share count.
+    const merged = mergeHolding(p.holdings, { ticker, shares, costBasis });
+    p.holdings = merged.holdings;
     await persistPortfolio(p);
+    const now = p.holdings.find(h => normalizeTicker(h.ticker) === ticker);
 
     return {
-      actionText: `Added ${ticker}${shares ? ` (${shares} shares)` : ''} to "${p.name}"`,
-      result: { success:true, portfolio:p.name, ticker, shares, costBasis, totalHoldings:p.holdings.length }
+      actionText: `${merged.merged ? 'Updated' : 'Added'} ${ticker} in "${p.name}" — now ${now.shares} shares${now.costBasis ? ' @ $' + now.costBasis.toFixed(2) + ' avg' : ''}`,
+      result: { success:true, portfolio:p.name, ticker, shares:now.shares, costBasis:now.costBasis, totalHoldings:p.holdings.length }
     };
   }
 
@@ -2174,6 +2791,9 @@ ${readLines.length ? readLines.join('\n') : '(none yet)'}`;
     const name = (input.portfolio_name || '').trim();
     if (!name) return { actionText:"Couldn't create portfolio — no name given.", result:{ success:false } };
     const existing = await findPortfolioByName(name);
+    if (!existing && !(await checkPortfolioLimit())){
+      return { actionText:'Free plan portfolio limit reached — upgrade prompt shown.', result:{ success:false, error:'free portfolio limit' } };
+    }
     if (existing) return { actionText:`Portfolio "${name}" already exists`, result:{ success:true, alreadyExisted:true } };
     const p = { id: uid(), name, createdAt: new Date().toLocaleDateString(), holdings: [], lastUpdate: null };
     await setPortfolio(p);
@@ -2333,7 +2953,7 @@ ${readLines.length ? readLines.join('\n') : '(none yet)'}`;
     const fullSystemPrompt = `${cfg.system_prompt ? cfg.system_prompt + '\n\n' : ''}${systemPrompt}\n\n(Note: search and portfolio actions from chat aren't available on this provider yet.)`;
     const messages = historyToPlainMessages();
 
-    const result = await window.electronAPI.aiChatCompletion(
+    const result = await aiChatCompletionGuarded(
       { ...cfg, system_prompt: fullSystemPrompt },
       messages
     );

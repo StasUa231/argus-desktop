@@ -5,17 +5,37 @@ const fs = require('fs');
 const { listModels, chatCompletion, testConnection, chatWithTools } = require('./providers');
 
 const dataFile = () => path.join(app.getPath('userData'), 'argus-data.json');
+const backupFile = () => path.join(app.getPath('userData'), 'argus-data.json.bak');
 
+// Load the store, falling back to the .bak copy if the main file is corrupt
+// or truncated (e.g. the app was killed mid-write). Returning {} on a parse
+// error used to silently wipe every portfolio on the next save.
 function loadStore(){
-  try {
-    return JSON.parse(fs.readFileSync(dataFile(), 'utf-8'));
-  } catch (e) {
-    return {};
+  for (const file of [dataFile(), backupFile()]){
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch (e) { /* try the next candidate */ }
   }
+  return {};
 }
 
+// Atomic save: write to a temp file, keep the previous good file as .bak,
+// then rename over the original. A crash mid-save can no longer truncate
+// the only copy of the user's portfolios.
 function saveStore(store){
-  fs.writeFileSync(dataFile(), JSON.stringify(store), 'utf-8');
+  const file = dataFile();
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(store), 'utf-8');
+  try { if (fs.existsSync(file)) fs.copyFileSync(file, backupFile()); } catch (e) { /* backup is best-effort */ }
+  fs.renameSync(tmp, file);
+}
+
+// Every outbound request gets a timeout so a hung connection can't freeze
+// a price refresh or an AI call forever.
+const FETCH_TIMEOUT_MS = 30000;
+function fetchWithTimeout(url, options){
+  return fetch(url, { ...(options || {}), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 }
 
 let store = {};
@@ -63,7 +83,11 @@ function createWindow(){
   autoUpdater.on('update-downloaded', (info) => send('update-status', { status: 'ready', version: info.version }));
   autoUpdater.on('error', (err) => send('update-status', { status: 'error', message: String(err && err.message ? err.message : err) }));
 
-  setTimeout(() => { autoUpdater.checkForUpdates().catch(() => {}); }, 3000);
+  // Auto-update only makes sense in the packaged app; in dev (electron .)
+  // there is no update feed and electron-updater just errors.
+  if (app.isPackaged){
+    setTimeout(() => { autoUpdater.checkForUpdates().catch(() => {}); }, 3000);
+  }
 }
 
 // ---- Storage, matching the same get/set/delete/list contract the app already expects ----
@@ -93,7 +117,15 @@ ipcMain.handle('storage-list', (event, { prefix }) => {
 // not a browser page — meaning there's no CORS restriction to work around. ----
 ipcMain.handle('http-request', async (event, { url, method, headers, body }) => {
   try {
-    const r = await fetch(url, { method: method || 'GET', headers: headers || {}, body });
+    // Only https (plus http on localhost for local providers) — the renderer
+    // should never be able to make the main process fetch arbitrary
+    // internal/file URLs.
+    const parsed = new URL(url);
+    const isLocal = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)){
+      return { ok: false, status: 0, json: null, text: 'Blocked non-https URL.' };
+    }
+    const r = await fetchWithTimeout(url, { method: method || 'GET', headers: headers || {}, body });
     const text = await r.text();
     let json = null;
     try { json = JSON.parse(text); } catch (e) { /* not JSON, leave null */ }
@@ -127,7 +159,7 @@ ipcMain.handle('ai-chat-with-tools', async (event, { config, messages, tools }) 
 async function webSearch(query, maxResults){
   try {
     const url = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`;
-    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
     const html = await r.text();
 
     const results = [];
@@ -147,20 +179,66 @@ ipcMain.handle('web-search', async (event, { query, maxResults }) => {
   return await webSearch(query, maxResults);
 });
 
-// ---- Live prices: Stooq is free and needs no API key. Best-effort, returns
-// null per-ticker on failure rather than throwing, so one bad ticker doesn't
-// break the whole portfolio refresh.
+// ---- Live prices: Yahoo Finance chart API (unofficial, no key). Best-effort,
+// returns null per-ticker on failure rather than throwing, so one bad ticker
+// doesn't break the whole portfolio refresh. NOTE: this endpoint is not a
+// licensed commercial data feed — see PLAN.md before charging money at scale.
+// Previous trading day close for the day-change percent. Yahoo's
+// chartPreviousClose is the close BEFORE the requested chart range, so
+// with range=5d it is about a week old and the "day" change was really
+// a 5-day change. Correct sources, in order: meta.previousClose when
+// Yahoo sends it, else the daily close series: the bar before the
+// regular-market date, or the last bar when the market has not opened
+// yet today (pre-market / weekend, price is still the last close).
+function previousTradingClose(meta, timestamps, closes){
+  if (meta && meta.previousClose != null && isFinite(meta.previousClose) && meta.previousClose > 0){
+    return meta.previousClose;
+  }
+  if (!Array.isArray(timestamps) || !Array.isArray(closes)) return null;
+  const bars = [];
+  for (let i = 0; i < timestamps.length; i++){
+    if (closes[i] != null && isFinite(closes[i]) && closes[i] > 0) bars.push({ t: timestamps[i], close: closes[i] });
+  }
+  if (!bars.length) return null;
+  const marketTime = meta && meta.regularMarketTime;
+  if (marketTime){
+    const marketDay = new Date(marketTime * 1000).toISOString().slice(0, 10);
+    const todayIdx = bars.findIndex(b => new Date(b.t * 1000).toISOString().slice(0, 10) === marketDay);
+    if (todayIdx > 0) return bars[todayIdx - 1].close;
+    if (todayIdx === 0) return null; // no earlier bar in range
+    // No bar for the market date: last bar is the previous close.
+    return bars[bars.length - 1].close;
+  }
+  return bars.length > 1 ? bars[bars.length - 2].close : null;
+}
+function computeDayChangePct(price, previousClose){
+  return (previousClose && isFinite(previousClose) && previousClose > 0 && isFinite(price))
+    ? ((price - previousClose) / previousClose) * 100
+    : null;
+}
+
 async function fetchStockPrice(ticker){
   try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1d`;
-    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=5d`;
+    const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!r.ok) return null;
     const data = await r.json();
     const result = data && data.chart && data.chart.result && data.chart.result[0];
-    const price = result && result.meta && result.meta.regularMarketPrice;
-    if (!price) { console.log(`[Argus] Yahoo: no price found for ${ticker}`, JSON.stringify(data).slice(0,300)); return null; }
-    const time = result.meta.regularMarketTime;
+    const meta = result && result.meta;
+    const price = meta && meta.regularMarketPrice;
+    if (price == null || !isFinite(price)) { console.log(`[Argus] Yahoo: no price found for ${ticker}`); return null; }
+    const time = meta.regularMarketTime;
     const date = time ? new Date(time * 1000).toISOString().slice(0, 10) : '';
-    return { price, date };
+    const quote = result.indicators && result.indicators.quote && result.indicators.quote[0];
+    const previousClose = previousTradingClose(meta, result.timestamp, quote && quote.close);
+    return {
+      price,
+      date,
+      previousClose,
+      dayChangePct: computeDayChangePct(price, previousClose),
+      currency: meta.currency || 'USD',
+      exchange: meta.exchangeName || '',
+    };
   } catch (e) {
     console.error(`[Argus] Yahoo fetch failed for ${ticker}:`, e);
     return null;
@@ -168,10 +246,12 @@ async function fetchStockPrice(ticker){
 }
 
 ipcMain.handle('get-stock-prices', async (event, { tickers }) => {
+  // Dedupe and fetch in parallel — sequential fetching made a 20-holding
+  // refresh take 20 round trips.
+  const unique = [...new Set((tickers || []).map(t => String(t || '').trim().toUpperCase()).filter(Boolean))];
+  const results = await Promise.all(unique.map(t => fetchStockPrice(t)));
   const out = {};
-  for (const t of tickers){
-    out[t] = await fetchStockPrice(t);
-  }
+  unique.forEach((t, i) => { out[t] = results[i]; });
   return out;
 });
 
@@ -184,7 +264,8 @@ ipcMain.handle('get-stock-prices', async (event, { tickers }) => {
 async function fetchStockHistory(ticker, range, interval){
   try {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${encodeURIComponent(interval || '1wk')}&range=${encodeURIComponent(range || '1y')}`;
-    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!r.ok) return [];
     const data = await r.json();
     const result = data && data.chart && data.chart.result && data.chart.result[0];
     if (!result || !result.timestamp) return [];
@@ -213,7 +294,10 @@ ipcMain.handle('get-stock-history', async (event, { ticker, range, interval }) =
 });
 
 ipcMain.handle('open-external', (event, { url }) => {
-  shell.openExternal(url);
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') shell.openExternal(url);
+  } catch (e) { /* ignore malformed URLs */ }
 });
 
 ipcMain.handle('install-update-now', () => {
